@@ -1,130 +1,149 @@
 """
-wifi_setup.py — идемпотентная настройка Wi-Fi на её роутере через туннель.
+wifi_setup.py — идемпотентная настройка Wi-Fi на её Netcraze через туннель.
 
-Правило: «готово» = только после независимой проверки сохранённого
-состояния из НОВОГО подключения.
+Правило: «готово» = только после независимой проверки сохранённого состояния
+из НОВОГО подключения + строка «Saving (cli)» в выводе batch.
 
 Целевое состояние:
-  WF_Party     : psk 1212121212, WPA2 (без WPA3 — старые телефоны)
-  WF_Party_5G  : psk 1212121212, WPA2
+  WF_Party     : WPA2-PSK, без WPA3 (старые телефоны)
+  WF_Party_5G  : WPA2-PSK
 
-Запуск: python -I wifi_setup.py
+Урок 22.11: `encryption key 1 <psk>` — это WEP-ключ, а НЕ пароль WPA2.
+Пароль WPA2 = `authentication wpa-psk <psk>`; в конфиге он хранится хэшем
+(`authentication wpa-psk ns3 <hash>`), значение не перечитать. Поэтому
+проверяем: ssid + наличие wpa-psk + отсутствие WEP + wpa2 без wpa3.
+Конфиг ≠ истина: третий слой — show associations (реальные станции в эфире).
+
+Запуск:  python wifi_setup.py [--force]   (--force = переприменить пароль)
+Пароль admin: NETCRAZE_ADMIN_PASS или ввод. Хост: NETCRAZE_HOST (10.20.20.2).
 """
-import subprocess, sys, time, os, re
+import getpass
+import os
+import re
+import sys
+import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-HOST = "10.20.20.2"
-ASKPASS = r"C:\Users\yellow\AppData\Local\Temp\askpass-her.sh"
-ENV = {**os.environ,
-       "SSH_ASKPASS": ASKPASS, "SSH_ASKPASS_REQUIRE": "force",
-       "DISPLAY": ":0", "MSYS_NO_PATHCONV": "1"}
+from netcraze_toolkit import ssh_batch, ssh_run
 
+HER = os.environ.get("NETCRAZE_HOST", "10.20.20.2")
+# Только СИСТЕМНЫЕ имена: rename-имена слетают после ребута, парсер по ним врёт.
 SYSNAMES = {"WifiMaster0/AccessPoint0": "WF_Party",
             "WifiMaster1/AccessPoint0": "WF_Party_5G"}
-
 PSK = "1212121212"
+
 
 def say(s):
     print(s, flush=True)
 
-def clean(s):
-    return s.replace("\x1b[K", "").replace("\r", "")
 
-def ssh_cmd(cli_line, timeout=45):
-    """Одна NDMS-команда (независимое чтение)."""
-    env = {**ENV, "SSH_ASKPASS": ASKPASS}
-    r = subprocess.run(
-        ["ssh", "-o", "StrictHostKeyChecking=no",
-         "-o", "UserKnownHostsFile=/dev/null", f"admin@{HOST}", cli_line],
-        capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=timeout, env=env)
-    return clean(r.stdout)
-
-def get_state():
-    """Wi-Fi из running-config (независимое чтение)."""
-    out = ssh_cmd("show running-config")
-    say(f"  (running-config: {len(out)} байт)")
+def wifi_state(config):
+    """Состояние AP из running/startup-config по системным именам."""
     state = {}
     for sysname, label in SYSNAMES.items():
-        m = re.search(r"interface " + re.escape(sysname) +
-                      r"\r?\n((?:[^\n]*\r?\n)*?)(?=interface |\Z)", out)
+        m = re.search(r"(?:^|\n)interface " + re.escape(sysname) +
+                      r"\n((?:[ \t]+[^\n]*\n?)*)", config)
         blk = m.group(1) if m else ""
         ssid = re.search(r"ssid (\S+)", blk)
-        key = re.search(r"encryption key 1 (\S+)", blk)
-        state[label] = {
-            "ssid": ssid.group(1) if ssid else None,
-            "key": key.group(1) if key else None,
-            "wpa2": "encryption wpa2" in blk,
-            "wpa3": "encryption wpa3" in blk,
-        }
+        state[label] = {"ssid": ssid.group(1) if ssid else None,
+                        "psk": "authentication wpa-psk" in blk,
+                        "wep": "encryption key" in blk,
+                        "wpa2": "encryption wpa2" in blk,
+                        "wpa3": "encryption wpa3" in blk}
     return state
 
-def apply_config():
-    """Применение: NDMS-команды построчно через ssh -tt. Таймаут не ошибка:
-    команды применяются до истечения, ssh просто висит после exit."""
-    lines = [""] * 8
-    for sysname, label in SYSNAMES.items():
-        lines += [f"interface {sysname}",
-                  f"ssid {label}",
-                  "encryption wpa2",
-                  "encryption key 1 " + PSK,
-                  "no encryption wpa3",
-                  "exit"]
-    lines += ["system configuration save"]
-    inp = "\n".join(lines) + "\nexit\n"
-    try:
-        subprocess.run(
-            ["ssh", "-tt", "-o", "StrictHostKeyChecking=no",
-             "-o", "UserKnownHostsFile=/dev/null", f"admin@{HOST}"],
-            input=inp, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=150, env=ENV)
-        say("  batch: сессия завершена (таймаут после exit — норма)")
-    except subprocess.TimeoutExpired:
-        say("  batch: сессия длиннее таймаута — команды уже применились")
-    except Exception as ex:
-        say(f"  batch: {str(ex)[:60]}")
 
-def main():
+def matches(s, label):
+    return (s["ssid"] == label and s["psk"] and not s["wep"]
+            and s["wpa2"] and not s["wpa3"])
+
+
+def fmt(s):
+    return " ".join(f"{k}={s[k]}" for k in ("ssid", "psk", "wep", "wpa2", "wpa3"))
+
+
+def read_config(admin_pass, what):
+    """Конфиг из НОВОГО подключения (независимое чтение)."""
+    out, rc = ssh_run(f"admin@{HER}", f"show {what}", admin_pass, timeout=45)
+    return out
+
+
+def show_running(admin_pass):
+    return wifi_state(read_config(admin_pass, "running-config"))
+
+
+def apply(cur, admin_pass):
+    """NDMS batch построчно. True — только если было 'Saving (cli)'."""
+    cmds = []
+    for sysname, label in SYSNAMES.items():
+        cmds += [f"interface {sysname}", f"ssid {label}", "encryption wpa2",
+                 "no encryption wpa3", f"authentication wpa-psk {PSK}"]
+        if cur[label]["wep"]:
+            cmds.append("no encryption key 1")
+        cmds.append("exit")
+    cmds.append("system configuration save")
+    out, rc = ssh_batch(f"admin@{HER}", cmds, admin_pass, timeout=120)
+    saved = "Saving (cli)" in out
+    say(f"  batch: rc={rc}, 'Saving (cli)': {'есть' if saved else 'НЕТ'}")
+    return saved
+
+
+def associations(admin_pass):
+    """Реальные станции в эфире — самый честный слой (конфиг может врать)."""
+    for sysname in SYSNAMES:
+        out, rc = ssh_batch(f"admin@{HER}",
+                            [f"interface {sysname}", "show associations", "exit"],
+                            admin_pass, timeout=60)
+        body = [l.strip() for l in out.splitlines() if l.strip()]
+        say(f"  {sysname}:")
+        for l in body[-10:]:
+            say("    " + l)
+
+
+def main(force=False):
     say("=" * 60)
     say("WIFI SETUP — идемпотентная настройка с проверкой сохранения")
     say("=" * 60)
+    admin_pass = os.environ.get("NETCRAZE_ADMIN_PASS") or \
+        getpass.getpass(f"Пароль admin её роутера ({HER}): ")
 
-    say("\n[1/4] Текущее состояние (независимое чтение):")
-    st = get_state()
-    for label, s in st.items():
-        say(f"  {label}: ssid={s['ssid']} key={s['key']} wpa2={s['wpa2']} wpa3={s['wpa3']}")
+    say("\n[1/4] Текущее состояние (running-config, новое подключение):")
+    cur = show_running(admin_pass)
+    for label, s in cur.items():
+        say(f"  {label}: {fmt(s)}")
 
-    need = any(
-        st.get(label, {}).get("ssid") != label or
-        st.get(label, {}).get("key") != PSK or
-        not st.get(label, {}).get("wpa2") or
-        st.get(label, {}).get("wpa3")
-        for label in SYSNAMES.values())
-
-    if need:
-        say("\n[2/4] Применение (NDMS batch):")
-        apply_config()
+    if force or not all(matches(cur[l], l) for l in SYSNAMES.values()):
+        say("\n[2/4] Применение (NDMS batch + save):")
+        saved = apply(cur, admin_pass)
     else:
-        say("\nСостояние уже соответствует целевому — применение не требуется.")
+        say("\n[2/4] Running-config уже целевой — применение не требуется.")
+        saved = True
 
-    say("\n[3/4] Независимая проверка (новое подключение):")
+    say("\n[3/4] Независимая проверка (новые подключения: running + startup):")
     time.sleep(3)
-    st2 = get_state()
-    all_ok = True
-    for label, s in st2.items():
-        ok = (s.get("ssid") == label and s.get("key") == PSK and
-              s.get("wpa2") and not s.get("wpa3"))
+    run = show_running(admin_pass)
+    start = wifi_state(read_config(admin_pass, "startup-config"))
+    all_ok = saved
+    for label in SYSNAMES.values():
+        ok = matches(run[label], label) and matches(start[label], label)
         all_ok = all_ok and ok
-        say(f"  {label}: ssid={s.get('ssid')} key={s.get('key')} "
-            f"wpa2={s.get('wpa2')} wpa3={s.get('wpa3')} {'OK' if ok else 'FAIL'}")
+        say(f"  {label}: running {fmt(run[label])}")
+        say(f"  {' ' * len(label)}  startup  {fmt(start[label])}  "
+            f"{'OK' if ok else 'FAIL'}")
+    if not saved:
+        say("  save НЕ подтверждён строкой 'Saving (cli)' — после ребута слетит.")
 
     say("\n[4/4] Вердикт:")
     if all_ok:
-        say("ВСЁ ПРИМЕНЕНО И ПРОВЕРЕНО ИЗ НОВОГО ПОДКЛЮЧЕНИЯ.")
-        say("Телефон: забыть старую сеть → WF_Party / 1212121212")
+        say("ВСЁ ПРИМЕНЕНО, СОХРАНЕНО И ПЕРЕЧИТАНО ИЗ НОВОГО ПОДКЛЮЧЕНИЯ.")
+        say("\nРеальный эфир (show associations):")
+        associations(admin_pass)
     else:
         say("ЕСТЬ РАСХОЖДЕНИЯ — смотри лог выше.")
+    return 0 if all_ok else 1
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main(force="--force" in sys.argv[1:]))

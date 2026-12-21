@@ -1,0 +1,3 @@
+# Скрипты для роутера должны оставаться с LF: CRLF ломает '#!/bin/sh' на devices.
+*.sh text eol=lf
+*.py text eol=lf
