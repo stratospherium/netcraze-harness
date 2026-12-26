@@ -56,8 +56,9 @@ def wifi_state(config):
 
 
 def matches(s, label):
-    return (s["ssid"] == label and s["psk"] and not s["wep"]
-            and s["wpa2"] and not s["wpa3"])
+    """Целевое состояние. Остаточный WEP-ключ (`encryption key 1`) при заданных
+    wpa-psk и wpa2 инертен: сбоем не считается, но виден в выводе (wep=True)."""
+    return (s["ssid"] == label and s["psk"] and s["wpa2"] and not s["wpa3"])
 
 
 def fmt(s):
@@ -65,9 +66,13 @@ def fmt(s):
 
 
 def read_config(admin_pass, what):
-    """Конфиг из НОВОГО подключения (независимое чтение)."""
-    out, rc = ssh_run(f"admin@{HER}", f"show {what}", admin_pass, timeout=45)
-    return out
+    """Конфиг из НОВОГО подключения (независимое чтение). На Netcraze 5.1.9 нет
+    `show startup-config` («no such command»): сохранённый читается как
+    `more startup-config`; `system configuration save` всегда печатает
+    «Saving (cli)», даже когда сохранять нечего — отличить несохранённое им нельзя."""
+    cmd = "more startup-config" if what == "startup-config" else "show running-config"
+    out, rc = ssh_run(f"admin@{HER}", cmd, admin_pass, timeout=45)
+    return out if rc == 0 else ""
 
 
 def show_running(admin_pass):

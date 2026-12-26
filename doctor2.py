@@ -224,6 +224,12 @@ def entware_plane():
     vols = [" → ".join([l.split()[0], l.split()[2] if len(l.split()) > 2 else "?"])
             for l in mount if "/tmp/mnt/" in l]
     note("USB-том(а) смонтированы", bool(vols), "; ".join(vols) or "нет /tmp/mnt/*")
+    # запасная флешка: без неё flash_failover.py переключаться не на что
+    if len(vols) >= 2:
+        note("Запасная флешка вставлена", True, f"томов: {len(vols)}")
+    else:
+        warn("Запасная флешка", "вставлен один том — при отвале основной переключаться "
+                                "не на что (flash_failover.py)")
     ver = (sec.get("xray") or [""])[0].strip()
     note("xray запущен", "xray" in ps, ver[:60])
     note("dropbear запущен", "dropbear" in ps)
