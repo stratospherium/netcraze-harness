@@ -212,7 +212,11 @@ def entware_plane():
     cmd = ("echo '@mount'; mount; echo '@ps'; ps | grep -v grep | grep -E 'xray|dropbear'; "
            "echo '@route'; ip route; echo '@nat'; iptables -t nat -S PREROUTING; "
            "iptables -t nat -S vless_all 2>&1; echo '@mtu'; cat /sys/class/net/nwg1/mtu; "
-           "echo '@xray'; xray version 2>&1 | head -1")
+           "echo '@xray'; xray version 2>&1 | head -1; "
+           # прямой VPN: исходящие xray привязаны к WAN-интерфейсу (sockopt.interface)
+           "echo '@xcfg'; grep -c '\"interface\": \"eth3\"' /opt/etc/xray/config.json; "
+           "curl -m 10 -sS --socks5 127.0.0.1:222 -o /dev/null https://api.telegram.org 2>/dev/null; "
+           "sleep 1; echo '@conn'; netstat -tn 2>/dev/null | grep 77.221.140.43 | grep ESTABLISHED | head -4")
     out, rc = ssh_run(f"root@{HER}", cmd, ent, port=2223, timeout=45)  # одна сессия = нет lockout
     note("Entware SSH (dropbear :2223, root)", rc == 0, f"rc={rc}")
     if rc != 0:
@@ -242,6 +246,16 @@ def entware_plane():
          "; ".join(nat)[:150] or "цепочки нет")
     mtu = (sec.get("mtu") or [""])[0].strip()
     note("MTU nwg1 ≤ 1280", mtu.isdigit() and int(mtu) <= 1280, f"MTU={mtu or '?'}")
+    # Прямой VPN (27.12): VPS должен быть достижим без дома пользователя.
+    xcfg = (sec.get("xcfg") or ["0"])[0].strip()
+    note("Прямой VPN: исходящие xray привязаны к WAN-интерфейсу",
+         xcfg.isdigit() and int(xcfg) >= 3,
+         f"sockopt.interface=eth3 в {xcfg or '?'} исходящих (нужно 3)")
+    conn = [l for l in sec.get("conn", []) if "ESTABLISHED" in l]
+    via_wg = [l for l in conn if l.split()[3].startswith("10.20.20.2:")]
+    note("Прямой VPN: соединения с VPS идут с WAN-адреса, не через туннель",
+         bool(conn) and not via_wg,
+         "; ".join(" ".join(l.split()[3:5]) for l in conn[:2]) or "нет установленных соединений")
 
 
 def curl(url):
