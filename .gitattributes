@@ -1,3 +1,5 @@
 # Скрипты для роутера должны оставаться с LF: CRLF ломает '#!/bin/sh' на devices.
 *.sh text eol=lf
 *.py text eol=lf
+# Файлы, которые уходят в образ OpenWrt, тоже всегда LF (uci-defaults запускается sh).
+mikrotik/openwrt-rb2011/files/** text eol=lf

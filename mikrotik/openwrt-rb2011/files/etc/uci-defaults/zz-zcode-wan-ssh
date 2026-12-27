@@ -1,0 +1,30 @@
+#!/bin/sh
+# Страховка первого запуска OpenWrt на MikroTik RB2011 ПОСЛЕ установки в NAND.
+# Роутер подключён к сети единственным кабелем через ether1, который в OpenWrt
+# называется wan, и заводской фаервол закрывает его целиком.
+#
+# При установке через sysupgrade -f на устройство приходит архив с /etc/config,
+# где правило SSH уже есть. Этот скрипт лежит в том же архиве и выполняется один
+# раз при первом старте: если правило или адрес LAN по какой-то причине не
+# восстановились — добавить. Если всё на месте — ничего не менять.
+#
+# Внешние адреса, ключи и пароли здесь отсутствуют: 192.168.1.0/24 — локальная
+# сеть оператора, 192.168.88.1 — LAN роутера (не совпадает с 192.168.1.1 Keenetic).
+if ! uci -q show firewall | grep -q "name='zcode-ssh-from-home-lan'"; then
+	uci -q batch <<'EOF'
+add firewall rule
+set firewall.@rule[-1].name='zcode-ssh-from-home-lan'
+set firewall.@rule[-1].src='wan'
+set firewall.@rule[-1].proto='tcp'
+set firewall.@rule[-1].dest_port='22'
+set firewall.@rule[-1].src_ip='192.168.1.0/24'
+set firewall.@rule[-1].target='ACCEPT'
+commit firewall
+EOF
+fi
+[ "$(uci -q get network.lan.ipaddr)" = "192.168.88.1" ] || {
+	uci -q set network.lan.ipaddr='192.168.88.1'
+	uci -q set network.lan.netmask='255.255.255.0'
+	uci -q commit network
+}
+exit 0

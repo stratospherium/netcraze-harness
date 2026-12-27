@@ -1,0 +1,31 @@
+#!/bin/sh
+# Первый запуск OpenWrt на MikroTik RB2011UiAS-2HnD, который подключён к сети
+# единственным кабелем через ether1. В OpenWrt этот порт называется wan, и в
+# заводовой конфигурации он закрыт фаерволом — то есть после первой загрузки
+# на устройство не попасть. Скрипт выполняется один раз при первом старте
+# (initramfs или новая система на NAND) и затем удаляется.
+#
+# 1) разрешить SSH на wan только из домашней сети оператора;
+# 2) перенести LAN с 192.168.1.1 (совпадал бы с домашним Keenetic) на 192.168.88.1/24;
+# 3) страховка: если за 20 минут никто не вошёл и не создал /etc/zcode-stay —
+#    перезагрузка. При пробной загрузке в ОЗУ это возвращает устройство в
+#    прежнюю систему: RouterBOOT снова грузит RouterOS из NAND. Ничего на флеш
+#    не записывается.
+[ -f /etc/zcode-stay ] && exit 0
+
+uci -q batch <<'EOF'
+add firewall rule
+set firewall.@rule[-1].name='zcode-ssh-from-home-lan'
+set firewall.@rule[-1].src='wan'
+set firewall.@rule[-1].proto='tcp'
+set firewall.@rule[-1].dest_port='22'
+set firewall.@rule[-1].src_ip='192.168.1.0/24'
+set firewall.@rule[-1].target='ACCEPT'
+set network.lan.ipaddr='192.168.88.1'
+set network.lan.netmask='255.255.255.0'
+commit firewall
+commit network
+EOF
+
+( sleep 1200; [ -f /etc/zcode-stay ] || reboot ) >/dev/null 2>&1 &
+exit 0
