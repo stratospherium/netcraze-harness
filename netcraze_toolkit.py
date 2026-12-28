@@ -160,7 +160,10 @@ class NetcrazeAPI:
 # --- SSH: пароль через askpass, без файлов с паролем на диске ----------------
 SSH_OPTS = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=8",
-            "-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no"]
+            "-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no",
+            # 28.12.2026: без этого лимита неверный пароль ssh повторял трижды за одно
+            # подключение — три попытки из пяти до lockout (5/15 мин) ушли за один вызов.
+            "-o", "NumberOfPasswordPrompts=1"]
 
 
 def askpass_env(password):

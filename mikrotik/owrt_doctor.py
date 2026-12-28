@@ -149,6 +149,16 @@ def main(argv=None):
         else:
             R.fail("ТУННЕЛЬ", "exit через socks не получен" if not v_ip else "exit совпадает с прямым")
 
+        # «весь трафик РФ — напрямую»: геобазы на месте и маршрут проб из журнала xray
+        out, rc = sh(H, "ls /usr/share/xray/ 2>&1 | tr '\\n' ' '; echo; jsonfilter -i /etc/xray/config.json -e '@.routing.domainStrategy' 2>/dev/null; echo", 30)
+        files, strat = [p.strip() for p in out.split("\n")[:2]]
+        (R.ok if "geoip.dat" in files and "geosite.dat" in files else R.fail)(
+            "геобазы для «РФ напрямую»", f"{files or 'нет файлов'}; domainStrategy={strat or '?'}")
+        xsh = lambda cmd, t=40: sh(H, cmd, t)  # noqa: E731  — сигнатура, которую ждёт xp.route_of
+        for label, curl_cmd in (xp.PROBE_RU_DOMAIN, xp.PROBE_RU_IP):
+            route = xp.route_of(xsh, curl_cmd)
+            (R.ok if route.endswith("-> direct") else R.fail)(f"РФ напрямую: {label}", route or "нет записи в журнале")
+
     if a.ttl_probe:
         out, rc = sh(H, "jsonfilter -i /etc/xray/config.json -e '@.outbounds[0].settings.vnext[0].address' 2>/dev/null; echo @@; "
                         "jsonfilter -i /etc/xray/config.json -e '@.outbounds[0].settings.vnext[0].port' 2>/dev/null")
