@@ -19,6 +19,7 @@ SSH с wan, время (Reality требует ±90 с), служба xray и �
   owrt_doctor.py [--host 192.168.1.58] [--ttl-probe]
 """
 import argparse
+import calendar
 import os
 import re
 import sys
@@ -56,6 +57,26 @@ def mask(t):
 def sh(host, cmd, timeout=40):
     out, rc = nr.owrt_ssh_run(host, cmd, timeout=timeout)
     return out.replace("\r", ""), rc
+
+
+RC_FRESH_MIN = 10  # свежее «received real certificate» — это ошибка; старее — история в кольце logread
+MON = {m: i for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
+LOG_TS = re.compile(r"^(?:\w{3} )?(\w{3}) {1,2}(\d{1,2}) (\d{2}):(\d{2}):(\d{2})")
+
+
+def log_age(line, now_epoch):
+    """Минуты с момента записи строки logread (часы роутера — UTC); None, если даты в строке нет."""
+    m = LOG_TS.match(line.strip())
+    try:
+        mon, day, hh, mm, ss = (MON[m.group(1)], int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)))
+        now = int(now_epoch)
+    except (AttributeError, KeyError, ValueError, TypeError):
+        return None
+    year = time.gmtime(now).tm_year
+    ts = calendar.timegm((year, mon, day, hh, mm, ss, 0, 0, 0))
+    if ts > now + 86400:  # запись из прошлого года (декабрь → январь)
+        ts = calendar.timegm((year - 1, mon, day, hh, mm, ss, 0, 0, 0))
+    return (now - ts) / 60
 
 
 def main(argv=None):
@@ -120,9 +141,10 @@ def main(argv=None):
     out, rc = sh(H, "xray version 2>/dev/null | head -1; echo @@; ls -la /etc/xray/config.json 2>&1; echo @@; "
                     "uci -q get xray.enabled.enabled; echo @@; /etc/init.d/xray enabled && echo enabled || echo disabled; echo @@; "
                     "pgrep xray | head -1; echo @@; netstat -ltn 2>/dev/null | grep -E ':1080|:1501' | awk '{print $4}' | tr '\\n' ' '; echo @@; "
-                    "logread | grep -i xray | grep -iE 'error|failed|REALITY' | tail -3")
-    parts = (out.split("@@") + [""] * 7)[:7]
-    ver, perm, enabled, svc, pid, listen, errs = [p.strip() for p in parts]
+                    "logread | grep -i xray | grep -i 'real certificate' | tail -1; echo @@; "
+                    "logread | grep -i xray | grep -iE 'error|failed|REALITY' | grep -vi 'real certificate' | tail -3")
+    parts = (out.split("@@") + [""] * 8)[:8]
+    ver, perm, enabled, svc, pid, listen, rc_line, errs = [p.strip() for p in parts]
     if not ver:
         R.warn("xray", "не установлен (туннель не настраивался)")
     else:
@@ -132,22 +154,31 @@ def main(argv=None):
         (R.ok if svc == "enabled" else R.fail)("xray служба", f"autostart {svc}")
         (R.ok if pid else R.fail)("xray процесс", f"pid {pid or 'НЕТ'}")
         (R.ok if ":1080" in listen else R.warn)("xray слушает", listen or "ничего")
-        if "received real certificate" in errs:
-            R.fail("Reality", "received real certificate — сначала path_probe.py с ПК: путь перехватывает шлюз?")
-        elif errs:
-            R.warn("журнал xray", mask(errs.splitlines()[-1])[:110])
-        else:
-            R.ok("журнал xray", "ошибок нет")
 
         out, rc = sh(H, "curl -4 -m 20 -sS https://api.ipify.org 2>&1 | head -1; echo @@; "
                         "curl -4 -m 25 -sS --socks5-hostname 127.0.0.1:1080 https://api.ipify.org 2>&1 | head -1", timeout=70)
         d, v = [p.strip() for p in (out.split("@@") + [""])[:2]]
         d_ip, v_ip = (xp.IP_FULL.search(d) or [None])[0], (xp.IP_FULL.search(v) or [None])[0]
         (R.ok if d_ip else R.fail)("выход в интернет напрямую", mask(d_ip) if d_ip else mask(d)[:80])
-        if v_ip and d_ip and v_ip != d_ip:
+        tunnel = bool(v_ip and d_ip and v_ip != d_ip)
+        if tunnel:
             R.ok("ТУННЕЛЬ", f"exit через socks {mask(v_ip)} ≠ прямой {mask(d_ip)} — работает")
         else:
             R.fail("ТУННЕЛЬ", "exit через socks не получен" if not v_ip else "exit совпадает с прямым")
+
+        # журнал: «received real certificate» важна только СВЕЖАЯ (кольцо logread хранит и старые записи
+        # ещё долго после того, как шлюз перестал перехватывать путь)
+        rc_age = log_age(rc_line, rnow)
+        if rc_age is not None and rc_age <= RC_FRESH_MIN:
+            R.fail("Reality", f"received real certificate {rc_age:.0f} мин назад — сначала path_probe.py с ПК: "
+                              "путь перехватывает шлюз?")
+        elif rc_age is not None:
+            (R.ok if tunnel else R.warn)("Reality", f"«received real certificate» последний раз {rc_age / 60:.1f} ч назад — "
+                                                      "старая запись, с тех пор не повторялась")
+        elif errs:
+            R.warn("журнал xray", mask(errs.splitlines()[-1])[:110])
+        else:
+            R.ok("журнал xray", "ошибок нет")
 
         # «весь трафик РФ — напрямую»: геобазы на месте и маршрут проб из журнала xray
         out, rc = sh(H, "ls /usr/share/xray/ 2>&1 | tr '\\n' ' '; echo; jsonfilter -i /etc/xray/config.json -e '@.routing.domainStrategy' 2>/dev/null; echo", 30)
