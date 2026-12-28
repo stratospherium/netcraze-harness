@@ -235,6 +235,9 @@ def main(argv=None):
     ap.add_argument("--domain-strategy", default="IPIfNonMatch", help="AsIs | IPIfNonMatch | IPOnDemand")
     ap.add_argument("--geodata", default=GEO_DIR, help="каталог с обрезанными geoip.dat/geosite.dat")
     ap.add_argument("--no-geodata", action="store_true", help="не проверять/не ставить геобазы (правила РФ тогда не работают)")
+    ap.add_argument("--new-uuid", action="store_true",
+                    help="сгенерировать СОБСТВЕННЫЙ UUID для этого роутера вместо UUID из источника "
+                         "(печатается один раз — его нужно добавить в список клиентов на VPS)")
     ap.add_argument("--test-only", action="store_true", help="только xray run -test, службу не трогать")
     ap.add_argument("--check-only", action="store_true", help="не менять конфиг: только канареечный тест и пробы маршрута")
     a = ap.parse_args(argv)
@@ -255,10 +258,16 @@ def main(argv=None):
     ob = pick_outbound(src, tag)
     v, u = ob["settings"]["vnext"][0], ob["settings"]["vnext"][0]["users"][0]
     rs = ob["streamSettings"]["realitySettings"]
+    new_uuid = ""
+    if a.new_uuid:
+        import uuid as uuidlib
+        new_uuid = str(uuidlib.uuid4())
+        for user in v["users"]:
+            user["id"] = new_uuid
     say(f"исходящий {tag}: network={ob['streamSettings'].get('network')} порт={v['port']} "
         f"flow={u.get('flow')} fingerprint={rs.get('fingerprint')} адрес=<len {len(v['address'])}> "
-        f"uuid=<len {len(u['id'])}> pbk=<len {len(rs['publicKey'])}> sid=<len {len(rs['shortId'])}> "
-        f"sni=<len {len(rs['serverName'])}>")
+        f"uuid={'СВОЙ, сгенерирован' if new_uuid else 'из источника'} (<len {len(u['id'])}>) pbk=<len {len(rs['publicKey'])}> "
+        f"sid=<len {len(rs['shortId'])}> sni=<len {len(rs['serverName'])}>")
     cfg = build_config(ob, a.wan_if, a.geodata, a.domain_strategy)
     data = json.dumps(cfg, ensure_ascii=False, indent=1).encode("utf-8")
     say(f"конфиг собран: {len(data)} байт; исходящих {len(cfg['outbounds'])}, входящих {len(cfg['inbounds'])}, "
@@ -276,6 +285,11 @@ def main(argv=None):
     if "Configuration OK" not in out:
         say("ОШИБКА: xray не принял конфиг")
         return 2
+    if new_uuid:
+        # сверка перечитыванием: UUID на роутере совпадает с новым (на печать — только факт)
+        out, rc = sh(f"jsonfilter -i {REMOTE_CFG} -e '@.outbounds[0].settings.vnext[0].users[0].id'", 30)
+        say("UUID на роутере перечитан: " + ("совпадает с новым ✓" if out.strip() == new_uuid else "НЕ совпал!"))
+        say(f"UUID для регистрации на VPS (в список клиентов VLESS): {new_uuid}")
     if a.test_only:
         return 0
     out, rc = sh("uci set xray.enabled.enabled='1'; uci commit xray; /etc/init.d/xray enable; /etc/init.d/xray restart; sleep 6; "
