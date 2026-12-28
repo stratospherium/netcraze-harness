@@ -1,4 +1,4 @@
 #!/bin/sh
-# askpass-хелпер для ssh: печатает пароль из окружения MT_PASS.
+# askpass-хелпер для ssh: печатает пароль из окружения — SSH_PASS, иначе MT_PASS.
 # Сам пароль нигде не хранится — ни в этом файле, ни на диске.
-printf '%s\n' "$MT_PASS"
+printf '%s\n' "${SSH_PASS:-$MT_PASS}"

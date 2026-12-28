@@ -27,6 +27,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import netboot_run as nr  # noqa: E402
+import owrt_access as acc  # noqa: E402
 import xray_provision as xp  # noqa: E402
 
 
@@ -92,6 +93,22 @@ def main(argv=None):
     (R.ok if lan == "192.168.88.1" else R.fail)("LAN", f"br-lan {lan or '—'}")
     (R.ok if rule.isdigit() and int(rule) >= 1 else R.fail)("SSH с wan", f"правило zcode-ssh-from-home-lan: {rule or 'нет'}")
     (R.ok if len(keys.split()) >= 2 else R.warn)("ключи dropbear", f"{len(keys.split())} файлов")
+
+    # управление через WAN-порт (owrt_access.py): пароль root, наш ключ, правило LuCI, https
+    out, rc = sh(H, "awk -F: '$1==\"root\"{print (length($2)>0 ? \"set\" : \"EMPTY\")}' /etc/shadow; echo @@; "
+                    "grep -c ' zcode-harness$' /etc/dropbear/authorized_keys 2>/dev/null; echo @@; "
+                    "uci show firewall | grep -c \"name='zcode-luci-from-home-lan'\"; echo @@; uci -q get uhttpd.main.redirect_https")
+    pw, ownkey, luci_rule, redir = [p.strip() for p in (out.split("@@") + [""] * 4)[:4]]
+    (R.ok if pw == "set" else R.fail)("пароль root", "задан" if pw == "set" else f"{pw or 'не прочитано'} — с открытым управлением это дыра")
+    (R.ok if ownkey.isdigit() and int(ownkey) >= 1 else R.fail)("ключ автоматизации на роутере", f"{ownkey or 'нет'} ключ(а)")
+    (R.ok if luci_rule == "1" else R.warn)("правило LuCI на wan", "есть" if luci_rule == "1" else f"{luci_rule or 'нет'}")
+    try:
+        _, method, _ = acc.key_login(H)
+        (R.ok if method == "publickey" else R.fail)("вход SSH с ПК", f"метод {method or '—'} (нужен publickey)")
+    except Exception as e:  # noqa: BLE001
+        R.warn("вход SSH с ПК", f"проверка не удалась: {e.__class__.__name__}")
+    hp = acc.http_probes(H)
+    (R.ok if hp["https"].startswith("200") else R.warn)("LuCI https с ПК", hp["https"].split()[0] if hp["https"] else "нет ответа")
 
     # время: Reality отвергает клиента при расхождении часов с сервером > ~90 с
     try:

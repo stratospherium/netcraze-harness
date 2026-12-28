@@ -53,12 +53,9 @@ def say(msg):
 
 
 def owrt_scp_put(target, local, remote):
-    """scp (старый протокол -O: в initramfs нет sftp-server) с теми же опциями, что owrt_ssh_run."""
+    """scp (старый протокол -O: в initramfs нет sftp-server); вход «none» — система в ОЗУ без нашего ключа."""
     env = {k: v for k, v in os.environ.items() if k not in ("SSH_ASKPASS", "SSH_ASKPASS_REQUIRE")}
-    opts = ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
-            "-o", f"UserKnownHostsFile={nr.KNOWN_HOSTS_OWRT}", "-o", "LogLevel=ERROR",
-            "-o", "PubkeyAuthentication=no", "-o", "PasswordAuthentication=no",
-            "-o", "KbdInteractiveAuthentication=no"]
+    opts = nr.owrt_ssh_opts("none")
     import subprocess
     try:
         p = subprocess.Popen(["scp", "-O", *opts, local, f"root@{target}:{remote}"],
@@ -94,7 +91,7 @@ def main(argv=None):
     H = a.host
 
     def sh(cmd, timeout=40):
-        return nr.owrt_ssh_run(H, cmd, timeout=timeout)
+        return nr.owrt_ssh_run(H, cmd, timeout=timeout, auth="none")
 
     say("== 0. preflight")
     with open(a.image, "rb") as f:

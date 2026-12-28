@@ -29,7 +29,6 @@ import copy
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 
@@ -92,19 +91,8 @@ def build_config(ob, wan_if):
 
 def owrt_ssh_stdin(target, remote, data):
     """cat > remote через stdin (данные не проходят ни через командную строку, ни через диск ПК)."""
-    env = {k: v for k, v in os.environ.items() if k not in ("SSH_ASKPASS", "SSH_ASKPASS_REQUIRE")}
-    opts = ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
-            "-o", f"UserKnownHostsFile={nr.KNOWN_HOSTS_OWRT}", "-o", "LogLevel=ERROR",
-            "-o", "PubkeyAuthentication=no", "-o", "PasswordAuthentication=no",
-            "-o", "KbdInteractiveAuthentication=no"]
-    p = subprocess.Popen(["ssh", *opts, f"root@{target}", f"umask 077; cat > {remote}"],
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
-    try:
-        out, _ = p.communicate(data, timeout=60)
-        return out.decode("utf-8", "replace"), p.returncode
-    except subprocess.TimeoutExpired:
-        p.kill()
-        return "[TIMEOUT]", -1
+    out, rc = nr.owrt_ssh_run(target, f"umask 077; cat > {remote}", timeout=60, stdin=data)
+    return out, rc
 
 
 def resolve_on_router(host_name, via):

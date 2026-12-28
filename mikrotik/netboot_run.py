@@ -41,31 +41,51 @@ SERVER = os.path.join(HERE, "netboot_server.py")
 VERIFY = os.path.join(HERE, "owrt_image_tool.py")
 LOCAL = mt.LOCAL_DIR
 KNOWN_HOSTS_OWRT = os.path.join(LOCAL, "known_hosts_owrt")
+# Ключ автоматизации для входа на OpenWrt (закрытый — только здесь, вне git; ставит owrt_access.py).
+SSH_KEY = os.path.join(LOCAL, "keys", "zcode_ed25519")
 
 
 def say(msg):
     print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
 
 
-def owrt_ssh_run(target, command, timeout=30, user="root", port=22):
-    """Одна команда на свежем OpenWrt (root без пароля → аутентификация 'none', BatchMode).
-    Хост-ключ — в отдельный known_hosts_owrt: у dropbear он другой, ключ RouterOS не трогаем.
-    Возвращает (stdout, rc): rc=-1 таймаут, 255 отказ/ошибка ssh."""
-    env = {k: v for k, v in os.environ.items() if k not in ("SSH_ASKPASS", "SSH_ASKPASS_REQUIRE")}
+def owrt_ssh_opts(auth="auto"):
+    """Опции ssh для OpenWrt-роутера.
+    auth="auto": есть ключ автоматизации mikrotik-local/keys/zcode_ed25519 — вход по нему
+      (IdentitiesOnly: другие ключи ПК не предлагаются); пока пароль root пуст, клиент может
+      войти и методом «none» — отличить можно только по строке `using "…"` в отладочном выводе
+      (это делает owrt_access.py). Ключа нет — прежний режим свежей системы: root без пароля,
+      «none», BatchMode.
+    auth="none": принудительно «none» — для систем в ОЗУ / сразу после установки, где нашего
+      ключа ещё нет.
+    Проверено на клиенте ПК (OpenSSH 10.6, сборка MSYS): опции AuthMethods в нём НЕТ
+    («Bad configuration option: authmethods»)."""
     opts = ["-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
             "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
             "-o", f"UserKnownHostsFile={KNOWN_HOSTS_OWRT}", "-o", "LogLevel=ERROR",
-            "-o", "PubkeyAuthentication=no", "-o", "PasswordAuthentication=no",
-            "-o", "KbdInteractiveAuthentication=no"]
+            "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no"]
+    if auth == "auto" and os.path.exists(SSH_KEY):
+        return opts + ["-i", SSH_KEY, "-o", "IdentitiesOnly=yes", "-o", "PubkeyAuthentication=yes"]
+    return opts + ["-o", "PubkeyAuthentication=no"]
+
+
+def owrt_ssh_run(target, command, timeout=30, user="root", port=22, stdin=None, auth="auto", ssh_bin="ssh"):
+    """Одна команда на OpenWrt через SSH (режим входа — см. owrt_ssh_opts).
+    stdin — байты, которые уходят на стандартный ввод (скрипт для `sh -s`, пароль для `passwd`):
+    значения не проходят ни через командную строку, ни через диск.
+    Хост-ключ — в отдельный known_hosts_owrt: у dropbear он другой, ключ RouterOS не трогаем.
+    Возвращает (stdout, rc): rc=-1 таймаут, 255 отказ/ошибка ssh."""
+    env = {k: v for k, v in os.environ.items() if k not in ("SSH_ASKPASS", "SSH_ASKPASS_REQUIRE")}
+    opts = owrt_ssh_opts(auth)
     os.makedirs(os.path.dirname(KNOWN_HOSTS_OWRT), exist_ok=True)
     try:
-        p = subprocess.Popen(["ssh", *opts, "-p", str(port), f"{user}@{target}", command],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, env=env)
+        p = subprocess.Popen([ssh_bin, *opts, "-p", str(port), f"{user}@{target}", command],
+                             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
     except OSError as e:
         return f"не удалось запустить ssh: {e}", 127
     try:
-        out, _ = p.communicate(timeout=timeout)
+        out, _ = p.communicate(stdin, timeout=timeout)
         return out.decode("utf-8", "replace").replace("\r", ""), p.returncode
     except subprocess.TimeoutExpired:
         p.kill()
@@ -247,7 +267,7 @@ def main(argv=None):
         t1 = time.time()
         while time.time() - t1 < 90:
             out, rc = owrt_ssh_run(a.host, "touch /etc/zcode-stay; ls -la /etc/zcode-stay; "
-                                           "cat /etc/openwrt_release; uptime", timeout=20)
+                                           "cat /etc/openwrt_release; uptime", timeout=20, auth="none")
             if rc == 0 and "zcode-stay" in out:
                 armed = True
                 break
