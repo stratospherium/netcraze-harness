@@ -9,6 +9,12 @@ rx=0 с загрузки сервера = пакеты от неё не дохо
 DPI провайдера, роутер выключен). Флешки и Entware тут просто не видны —
 винить их до этой проверки нельзя.
 
+Урок 29.12: «24/24» два с половиной дня не видел, что YouTube ходил по QUIC
+(udp/443) мимо прокси: правило REJECT исчезло из FORWARD при пересборке
+файрвола, а сторож за ним не следил. Теперь каждое правило сторожа
+проверяется здесь, а плоскость данных тестируется ПО ПУТИ её клиентов
+(источник из её LAN), а не только по пути управления.
+
 Использование:
   python doctor2.py
 Пароли (иначе спрашиваются при запуске):
@@ -39,6 +45,10 @@ WG_IFACE = "Wireguard1"
 WG_PORT = 51821
 TROMKA = "77.221.140.43"
 HER_LAN = "192.168.2.0/24"
+# Сам роутер в её LAN: запросы с этого адреса попадают под то же правило xray
+# («источник 192.168.2.0/24 → prox-reserve»), что и её устройства.
+HER_LAN_IP = "192.168.2.1"
+YT_WATCH = "https://www.youtube.com/watch?v=Bd8_vO5zrjo"
 # Последний применённый конфиг её WG (без приватных ключей): источник endpoint,
 # когда сам роутер недоступен.
 HER_ENDPOINT_RECORD = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -46,6 +56,7 @@ HER_ENDPOINT_RECORD = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 NEVER = 2147483647
 
 results, warns = [], []
+state = {}  # разобранный вывод сессии Entware: нужен и в плоскости данных
 
 
 def note(name, ok, detail=""):
@@ -209,15 +220,23 @@ def entware_plane():
     note(f"Entware dropbear {HER}:2223", tcp_open(HER, 2223))
     if not results[-1]:
         return
-    cmd = ("echo '@mount'; mount; echo '@ps'; ps | grep -v grep | grep -E 'xray|dropbear'; "
-           "echo '@route'; ip route; echo '@nat'; iptables -t nat -S PREROUTING; "
-           "iptables -t nat -S vless_all 2>&1; echo '@mtu'; cat /sys/class/net/nwg1/mtu; "
-           "echo '@xray'; xray version 2>&1 | head -1; "
-           # прямой VPN: исходящие xray привязаны к WAN-интерфейсу (sockopt.interface)
-           "echo '@xcfg'; grep -c '\"interface\": \"eth3\"' /opt/etc/xray/config.json; "
-           "curl -m 10 -sS --socks5 127.0.0.1:222 -o /dev/null https://api.telegram.org 2>/dev/null; "
-           "sleep 1; echo '@conn'; netstat -tn 2>/dev/null | grep 77.221.140.43 | grep ESTABLISHED | head -4")
-    out, rc = ssh_run(f"root@{HER}", cmd, ent, port=2223, timeout=45)  # одна сессия = нет lockout
+    # Одна SSH-сессия на весь блок. Порядок внутри важен: @conn снимается после
+    # запроса к telegram (нужны живые соединения с VPS). Запросы @lanexit/@yt
+    # идут с адреса самого роутера в её LAN — так срабатывает то же правило
+    # xray, что и для её устройств (урок 29.12).
+    cmd = r"""
+echo '@mount'; mount; echo '@ps'; ps | grep -v grep | grep -E 'xray|dropbear'
+echo '@route'; ip route; echo '@nat'; iptables -t nat -S PREROUTING; iptables -t nat -S vless_all 2>&1
+echo '@mtu'; cat /sys/class/net/nwg1/mtu; echo '@xray'; xray version 2>&1 | head -1
+echo '@xcfg'; grep -c '"interface": "eth3"' /opt/etc/xray/config.json
+curl -m 10 -sS --socks5 127.0.0.1:222 -o /dev/null https://api.telegram.org 2>/dev/null
+sleep 1; echo '@conn'; netstat -tn 2>/dev/null | grep 77.221.140.43 | grep ESTABLISHED | head -4
+echo '@fwd'; iptables -S FORWARD
+echo '@lanexit'; curl --interface @LANIP@ -m 15 -sS --socks5 @LANIP@:222 https://api.ipify.org 2>&1; echo
+echo '@yt'; curl --interface @LANIP@ -m 20 -sS --socks5 @LANIP@:222 -H 'Cookie: SOCS=CAI' "@YT@" 2>&1 | grep -o -E '"playabilityStatus":\{"status":"[A-Z_]+"|"reason":"[^"]{0,120}"|"GL":"[A-Za-z]+"' | sort -u
+"""
+    cmd = cmd.strip().replace("@LANIP@", HER_LAN_IP).replace("@YT@", YT_WATCH)
+    out, rc = ssh_run(f"root@{HER}", cmd, ent, port=2223, timeout=80)  # одна сессия = нет lockout
     note("Entware SSH (dropbear :2223, root)", rc == 0, f"rc={rc}")
     if rc != 0:
         print("     " + out.strip().replace("\n", "\n     ")[:300], flush=True)
@@ -256,6 +275,15 @@ def entware_plane():
     note("Прямой VPN: соединения с VPS идут с WAN-адреса, не через туннель",
          bool(conn) and not via_wg,
          "; ".join(" ".join(l.split()[3:5]) for l in conn[:2]) or "нет установленных соединений")
+    # Урок 29.12: это правило исчезало при пересборке файрвола NDMS, сторож v7
+    # за ним не следил — YouTube уходил по QUIC напрямую через её провайдера.
+    quic = [l.strip() for l in sec.get("fwd", [])
+            if l.strip().startswith(f"-A FORWARD -s {HER_LAN} -p udp")
+            and "--dport 443 -j REJECT" in l]
+    note("QUIC (udp/443) из её LAN заблокирован — YouTube не уходит мимо прокси", bool(quic),
+         "правило REJECT на месте" if quic else "правила НЕТ: сторож S99fw v8 возвращает его "
+         "за 30 с; если не вернул — sh /opt/etc/init.d/S99fw start")
+    state["sec"] = sec
 
 
 def curl(url):
@@ -270,6 +298,29 @@ def curl(url):
 
 
 def data_plane():
+    # Сначала плоскость данных ПО ПУТИ её клиентов (запросы с её LAN-адреса
+    # роутера, см. entware_plane) — урок 29.12.
+    sec = state.get("sec", {})
+    lan = [l.strip() for l in sec.get("lanexit", []) if l.strip()]
+    note("Exit-IP по пути её клиентов (источник из её LAN)", TROMKA in lan,
+         "; ".join(lan)[:120] or "нет ответа")
+    # Репутация выхода в глазах Google: проба ролика без логина.
+    yt = sec.get("yt", [])
+
+    def pick(pattern):
+        return next((m.group(1) for l in yt for m in [re.search(pattern, l)] if m), "")
+
+    status, reason, gl = (pick(r'"status":"([A-Z_]+)"'), pick(r'"reason":"(.*)"'),
+                          pick(r'"GL":"([A-Za-z]+)"'))
+    if status == "OK":
+        note("YouTube отпускает ролик без «вы не робот»", True, f"страна выхода по Google: {gl or '?'}")
+    elif status:
+        warn("YouTube", f"Google отвечает «{reason}» (status {status}, страна выхода {gl or '?'}): "
+                        "выход VPS у Google под подозрением — на роутере не лечится "
+                        "(другой IP или WARP на стороне VPS)")
+    else:
+        warn("YouTube", "ответ на пробу ролика не получен через её прокси")
+    # Затем прежние пробы с этого ПК: они идут по пути управления (→ prox-main).
     for name, url, good in (("api.telegram.org через её socks :222",
                              "https://api.telegram.org", ("200", "302")),
                             ("www.youtube.com через её socks :222",
